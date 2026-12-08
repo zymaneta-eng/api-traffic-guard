@@ -1,282 +1,273 @@
-# API-Traffic-Guard
+# 🛡️ API Traffic Guard (`api-traffic-guard`)
 
-[![CI](https://github.com/zymaneta-eng/api-traffic-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/zymaneta-eng/api-traffic-guard/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-brightgreen.svg)](https://www.python.org/)
-[![FastAPI: 0.110+](https://img.shields.io/badge/FastAPI-0.110%2B-009688.svg)](https://fastapi.tiangolo.com/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![FastAPI 0.110+](https://img.shields.io/badge/FastAPI-0.110%2B-009688.svg)](https://fastapi.tiangolo.com/)
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
+[![License: Proprietary Commercial](https://img.shields.io/badge/License-Proprietary%20Commercial-blue.svg)](#-commercial-licensing--deployment)
 
-High-throughput distributed API traffic shaper and resilient rate limiter. Designed for **high-scale SaaS marketplaces, financial transaction gateways, and microservice ingress meshes** requiring sub-millisecond rate checks, multi-tier quota enforcement, and latency-aware adaptive load shedding.
+> **Public Architecture & Showcase Repository:** This repository presents the architecture, capabilities, and UI/CLI previews of the commercial `api-traffic-guard` package. Source code is maintained privately and provided under a commercial license (see [Commercial Licensing & Deployment](#-commercial-licensing--deployment)).
 
----
-
-## Executive Overview & Architectural Problem
-
-Uncontrolled traffic spikes, brute-force credential stuffing, and sudden consumer bursts cause catastrophic cascading failures across upstream backend services:
-1. **Boundary Double-Spike Anomaly**: Naive fixed-window rate limiters allow clients to exhaust their full quota at the end of window $W_1$ and immediately consume another full quota at the start of $W_2$, hitting backends with $2\times$ permitted concurrency.
-2. **Cascading Upstream Degradation**: When downstream database pools or third-party APIs stall, thread pools become saturated, leading to queue buildup, thread pool exhaustion, and complete system failure.
-3. **Rigid All-or-Nothing Throttling**: Standard limiters treat all clients identically during brownouts, dropping high-value enterprise transactions alongside anonymous free traffic.
-
-`api-traffic-guard` solves these challenges with an **adaptive, multi-tiered traffic shaping engine**:
-- **Dual Mathematical Limiters**: Smooth **Sliding Window Counter** with fractional time decay and **Token Bucket with Burst Capacity** ($C_{\text{burst}}$, continuous float replenishment).
-- **Adaptive Latency-Aware Load Shedding**: Continuously monitors rolling P95 response latency and concurrency; automatically sheds lower-priority traffic (`Free` tier) with HTTP 503 (`X-Load-Shed: true`) during brownouts, preserving SLAs for mission-critical `Enterprise` clients.
-- **Dual Storage Engine**: Thread-safe, atomic in-memory storage engine for sub-millisecond edge execution, alongside asynchronous Redis clustering support.
-- **RFC Standard Compliance**: Injects standard `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` headers on all responses.
-- **Flexible Deployment**: Functions as an ASGI middleware, a transparent reverse proxy, or a standalone sidecar check endpoint (`/v1/guard/check`) for Envoy and NGINX `auth_request` architectures.
+An **adaptive multi-tier API rate-limiting, load-shedding, and traffic-shaping service** built with Python, FastAPI, Pydantic v2, and Typer/Rich. It combines **Sliding Window Counter** and **Token Bucket** quota enforcement, **nearest-rank P95 latency and concurrency load shedding**, trusted **server-side API-key-to-tier resolution** with IP-bucketed fallback, RFC rate-limit response headers, a standalone sidecar evaluation endpoint (`/v1/guard/check`), WebSocket live telemetry (`/ws/traffic`), and a Rich CLI (`atg`).
 
 ---
 
-## Architectural Data Flow
+## 🎯 Who It Is For
+
+Designed for **SaaS API providers, B2B platform gateways, and microservice ingress teams** that need deterministic quota governance and brownout protection across subscription tiers:
+- Smooth out **boundary double-spike bursts** that bypass naive fixed-window counters.
+- Protect `PRO` and `ENTERPRISE` traffic during upstream slowdowns by **automatically shedding low-priority `FREE` requests** (`HTTP 503`, `X-Load-Shed: true`) when rolling P95 latency or active concurrency crosses configured thresholds.
+- Prevent **tier-spoofing and key-rotation attacks** by resolving tiers strictly from a trusted server-side key map and bucketing unauthenticated or unknown keys by client IP under the `FREE` tier.
+- Deploy either as an **in-process Starlette/FastAPI ASGI middleware** (`TrafficGuardMiddleware`) or as an **external sidecar evaluator** (`POST /v1/guard/check`) for NGINX `auth_request` / Envoy `ext_authz`.
+
+---
+
+## ✨ Key Features
+
+- **Dual Rate-Limiting Algorithms (`limiter.py` — `InMemoryLimiter`)**:
+  - **Sliding Window Counter (`LimiterAlgorithm.SLIDING_WINDOW`)**: $O(1)$ state per key using time-weighted decay of the previous window count plus the current window count.
+  - **Token Bucket (`LimiterAlgorithm.TOKEN_BUCKET`)**: Continuous floating-point token replenishment (`rate_limit_per_min / window_size_sec`) up to `burst_capacity`, with monotonic refill-clock protection against out-of-order timestamps.
+- **Multi-Tier Quota & Priority Policies (`PolicyConfig` / `TierPolicy`)**:
+  - Built-in defaults for `FREE` (`60` req/min, burst `15`, priority `1`), `PRO` (`600` req/min, burst `80`, priority `5`), and `ENTERPRISE` (`6000` req/min, burst `500`, priority `10`).
+- **Trusted Server-Side Tier Resolution (`GuardConfig.resolve_api_key_tiers`)**:
+  - Maps API keys (`X-API-Key`) to `ClientTier` from a JSON file (`ATG_API_KEYS_FILE`), inline JSON environment variable (`ATG_API_KEYS`), or Python configuration (`api_key_tiers`). Client-supplied tier fields/headers are ignored; unknown or missing keys fall back to `(client_ip, ClientTier.FREE)`.
+- **Latency & Concurrency-Aware Load Shedding (`shedder.py` — `AdaptiveLoadShedder`)**:
+  - Tracks a bounded rolling deque of latency samples (`latency_window_samples=200`), computes **nearest-rank P95 latency**, and monitors in-flight concurrency. When overloaded (`p95 >= 400.0 ms` across $\ge 5$ samples, or `active_concurrency >= 100`), sheds tiers with `priority_level <= 3` (`HTTP 503` + `X-Load-Shed: true` + `Retry-After: 5`).
+- **RFC Rate-Limit Headers (`RateLimitResult.to_rfc_headers`)**:
+  - Emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` on evaluated responses, plus `Retry-After` on throttled (`429`) or shed (`503`) decisions and `X-Load-Shed: true` when shed.
+- **FastAPI Service, WebSocket Stream & Rich CLI (`api.py`, `cli.py`)**:
+  - REST endpoints for health checks, sidecar quota evaluation, active tier inspection, runtime telemetry, per-key counter resets, demonstration proxied routes (`/proxy/{target_path}`), a `0.5s` WebSocket metrics feed (`/ws/traffic`), and the `atg` CLI (`test-load`, `inspect-keys`, `metrics`, `serve`).
+
+---
+
+## 🏗 System Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Inbound Request
-        Client[Client Request: X-API-Key / IP]
+    subgraph Inbound["Inbound Traffic & Sidecar Callers"]
+        HTTP["HTTP Client Request\n(X-API-Key or Client IP)"]
+        SIDE["API Gateway / Sidecar Caller\n(POST /v1/guard/check)"]
     end
 
-    subgraph Traffic Guard Evaluation
-        Identifier[Client & Tier Identification]
-        Shedder{Adaptive Load Shedder: P95 > 400ms?}
-        Limiter{Rate Limiter Engine: SW / TB}
+    subgraph Core["Traffic Guard Engine (src/api_traffic_guard)"]
+        MW["TrafficGuardMiddleware\n(ASGI Dispatch & Latency Timer)"]
+        MGR["TrafficGuardManager\n(identify_client / resolve_tier / evaluate)"]
+        SHED{"AdaptiveLoadShedder\n(P95 >= 400ms or Concurrency >= 100?)"}
+        LIM{"BaseLimiterBackend\n(InMemoryLimiter: SLIDING_WINDOW / TOKEN_BUCKET)"}
     end
 
-    subgraph Decision Paths
-        DropShed[HTTP 503: Service Degraded\nX-Load-Shed: true]
-        DropLimit[HTTP 429: Too Many Requests\nRetry-After: Ns]
-        Allow[Forward to Upstream Backend\nX-RateLimit Headers Injected]
+    subgraph Outcomes["HTTP Decisions & Telemetry"]
+        R503["HTTP 503 Service Degraded\n(X-Load-Shed: true, Retry-After: 5)"]
+        R429["HTTP 429 Too Many Requests\n(Retry-After, X-RateLimit-*)"]
+        R200["HTTP 200 Allowed\n(X-RateLimit-Limit / Remaining / Reset)"]
+        TELEM["TrafficMetrics\n(GET /v1/guard/metrics & WS /ws/traffic)"]
     end
 
-    subgraph Telemetry Bus
-        Metrics[Rolling P95 Latency & Concurrency Tracker]
-        WS[WebSocket Live Telemetry Stream]
-    end
-
-    Client --> Identifier
-    Identifier --> Shedder
-    Shedder -->|Overloaded & Priority <= 3| DropShed
-    Shedder -->|Healthy OR Priority > 3| Limiter
-    Limiter -->|Quota Exceeded| DropLimit
-    Limiter -->|Quota Available| Allow
-
-    Allow --> Metrics
-    DropShed --> Metrics
-    DropLimit --> Metrics
-    Metrics --> WS
+    HTTP --> MW
+    MW --> MGR
+    SIDE --> MGR
+    MGR --> SHED
+    SHED -->|"Overloaded & priority_level <= 3"| R503
+    SHED -->|"Healthy OR priority_level > 3"| LIM
+    LIM -->|"Quota Exceeded"| R429
+    LIM -->|"Quota Available"| R200
+    R503 --> TELEM
+    R429 --> TELEM
+    R200 --> TELEM
 ```
 
 ---
 
-## Adaptive Load Shedding Sequence
+## 🔄 Adaptive Load Shedding & Rate-Limit Sequence
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    participant Free as Free Tier Client
-    participant Ent as Enterprise VIP Client
-    participant Guard as API Traffic Guard
-    participant Backend as Upstream Backend Service
+    participant Free as FREE Client (Priority 1)
+    participant Ent as ENTERPRISE Client (Priority 10)
+    participant MW as TrafficGuardMiddleware
+    participant Mgr as TrafficGuardManager
+    participant Shed as AdaptiveLoadShedder
+    participant Lim as InMemoryLimiter
+    participant App as Route Handler (/proxy/{target_path})
 
-    Note over Backend: Database lock contention induces high latency (P95 = 550ms)
+    Note over Shed: Rolling nearest-rank P95 >= 400.0 ms (Overloaded)
 
-    Free->>Guard: GET /api/data (Priority = 1)
-    Guard->>Guard: Evaluate Adaptive Shedder (P95 550ms > 400ms threshold)
-    Guard-->>Free: HTTP 503 Service Degraded (X-Load-Shed: true)
+    Free->>MW: GET /proxy/orders (Unknown key -> IP bucket, FREE)
+    MW->>Mgr: evaluate(key=client_ip, tier=FREE, cost=1)
+    Mgr->>Shed: should_shed(TierPolicy[FREE])
+    Shed-->>Mgr: True (priority_level 1 <= min_shed_priority 3)
+    Mgr-->>MW: RateLimitResult(allowed=False, shed=True, retry_after=5)
+    MW-->>Free: HTTP 503 (X-Load-Shed: true, Retry-After: 5)
 
-    Ent->>Guard: GET /api/data (Priority = 10)
-    Guard->>Guard: Evaluate Adaptive Shedder (Enterprise Priority 10 > 3 threshold)
-    Guard->>Guard: Check Token Bucket (Quota Available)
-    Guard->>Backend: Forward Request
-    Backend-->>Guard: HTTP 200 OK
-    Guard-->>Ent: HTTP 200 OK + RFC RateLimit Headers
+    Ent->>MW: GET /proxy/orders (X-API-Key mapped to ENTERPRISE)
+    MW->>Mgr: evaluate(key=api_key, tier=ENTERPRISE, cost=1)
+    Mgr->>Shed: should_shed(TierPolicy[ENTERPRISE])
+    Shed-->>Mgr: False (priority_level 10 > min_shed_priority 3)
+    Mgr->>Lim: check(key=api_key, policy=ENTERPRISE, cost=1)
+    Lim-->>Mgr: RateLimitResult(allowed=True, remaining=5999)
+    MW->>App: call_next(request) (+ concurrency & latency tracking)
+    App-->>MW: HTTP 200 JSON
+    MW-->>Ent: HTTP 200 + X-RateLimit-Limit / Remaining / Reset
 ```
 
 ---
 
-## Mathematical Formulations
+## 📐 Rate-Limiting Algorithms
 
-### 1. Sliding Window Counter (Fractional Decay)
-Approximates rolling request counts across window $W$ (e.g., 60 seconds) with $O(1)$ memory per key:
+### 1. Sliding Window Counter (`LimiterAlgorithm.SLIDING_WINDOW`)
+Approximates rolling request counts across window $W$ (`window_size_sec`, default `60` seconds) with $O(1)$ memory per tracked key:
 
-$$\text{Count}_{\text{effective}} = \text{Count}_{\text{prev}} \times \left( \frac{W - (t - t_{\text{start}})}{W} \right) + \text{Count}_{\text{curr}}$$
+$$\text{Count}_{\text{estimated}} = \text{Count}_{\text{prev}} \times \max\left(0, \frac{W - (t - t_{\text{window\_start}})}{W}\right) + \text{Count}_{\text{curr}}$$
 
-A request with cost $C$ is permitted if $\text{Count}_{\text{effective}} + C \le \text{Limit}$.
+A request with quota cost $C$ is allowed when $\text{Count}_{\text{estimated}} + C \le \text{rate\_limit\_per\_min}$.
 
-### 2. Token Bucket with Continuous Float Replenishment
-Maintains a bucket with burst capacity $C_{\text{burst}}$ replenished at rate $R = \frac{\text{Rate}}{W}$ tokens/second:
+### 2. Token Bucket with Burst Capacity (`LimiterAlgorithm.TOKEN_BUCKET`)
+Maintains a floating-point token balance capped at $C_{\text{burst}}$ (`burst_capacity`) and replenished continuously at rate $R = \frac{\text{rate\_limit\_per\_min}}{W}$ tokens/second:
 
-$$\text{Tokens}(t) = \min\left(C_{\text{burst}}, \text{Tokens}(t_{\text{last}}) + (t - t_{\text{last}}) \times R\right)$$
+$$\text{Tokens}(t) = \min\left(C_{\text{burst}},\; \text{Tokens}(t_{\text{last}}) + \max(0, t - t_{\text{last}}) \times R\right)$$
 
-If $\text{Tokens}(t) \ge C$, tokens are decremented by $C$. Otherwise, the client is throttled with:
+If $\text{Tokens}(t) \ge C$, the request is permitted and $C$ tokens are deducted; otherwise it is rejected with:
 
-$$\text{Retry-After} = \left\lceil \frac{C - \text{Tokens}(t)}{R} \right\rceil$$
-
----
-
-## Key Features
-
-- **Sub-Millisecond Evaluation Overhead**: Core in-memory limiter checks execute in under $25\,\mu\text{s}$ per request with zero disk I/O.
-- **Hierarchical Tier Profiles**: Out-of-the-box support for `Free` (60 req/min, burst 15), `Pro` (600 req/min, burst 80), and `Enterprise` (6000 req/min, burst 500) tiers.
-- **Zero-Cloud Isolation Guarantee**: Built-in atomic in-memory engine eliminates third-party infrastructure requirements for unit tests and local deployments.
-- **RFC Standard Compliance**: Injects `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` headers across all responses.
-- **Sidecar Evaluator Endpoint**: Exposes `/v1/guard/check` for Envoy `ext_authz` and NGINX `auth_request` sidecar architectures.
-- **Interactive Developer TUI**: Rich console interface providing live load simulation, client key inspection, and telemetry dashboards.
+$$\text{Retry-After} = \max\left(1,\; \left\lceil \frac{C - \text{Tokens}(t)}{R} \right\rceil\right)$$
 
 ---
 
-## Quick Start
+## 🚀 Quick Start (Licensed Package Deployment)
 
-### 1. Installation
+> The commands below apply after receiving access to the licensed source package or private repository. This public repository contains documentation and visual previews only.
+
+### 1. Set Up Environment & Install Dependencies
+
+From the root directory of the delivered source package:
 
 ```bash
-# Clone repository
-git clone https://github.com/zymaneta-eng/api-traffic-guard.git
-cd api-traffic-guard
-
-# Create and activate virtual environment
 python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# Linux / macOS:
+# source .venv/bin/activate
 
-# Install package with developer dependencies
-pip install -e ".[dev]"
+pip install -r requirements.txt
+pip install -e .   # installs `api_traffic_guard` and registers the `atg` CLI script
+cp .env.example .env
 ```
 
-### 2. Run the Interactive CLI
+### 2. Run Traffic Simulations & Diagnostics via CLI (`atg`)
 
-Simulate high-throughput traffic load across Free, Pro, and Enterprise tiers:
 ```bash
+# View CLI commands and help:
+python -m api_traffic_guard.cli --help
+
+# Simulate 500 requests across 5 FREE, 3 PRO, and 2 ENTERPRISE clients:
 atg test-load --requests 500 --free 5 --pro 3 --ent 2
-```
 
-Simulate an upstream latency spike to verify adaptive load shedding:
-```bash
+# Simulate an upstream latency spike (650 ms > 400 ms P95 threshold) to verify load shedding:
 atg test-load --requests 200 --spike
-```
 
-Inspect remaining quotas and token bucket statuses for client keys:
-```bash
+# Inspect configured tier quotas and initial sliding-window / token-bucket capacities for keys:
 atg inspect-keys --keys "client_free_0,pro_client_0,ent_client_0"
-```
 
-Display real-time traffic statistics and tier policy limits:
-```bash
+# Display configured tier policy table and local runtime health summary:
 atg metrics
 ```
 
-Launch the FastAPI Reverse Proxy and Telemetry Gateway:
+### 3. Launch the FastAPI Service & Swagger UI
+
 ```bash
+# Using the CLI wrapper:
 atg serve --host 127.0.0.1 --port 8000
+
+# Or directly via Uvicorn:
+uvicorn api_traffic_guard.api:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Access Swagger UI documentation at `http://localhost:8000/docs`.
+Open interactive OpenAPI documentation at `http://127.0.0.1:8000/docs`.
 
----
-
-## REST & Streaming API Reference
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/health` | System health status check |
-| `POST` | `/v1/guard/check` | Standalone sidecar evaluation endpoint returning RFC headers |
-| `GET` | `/v1/guard/tiers` | Retrieve active client tier quotas and burst capacities |
-| `GET` | `/v1/guard/metrics` | Retrieve real-time traffic statistics, P95 latency, and shedding state |
-| `POST` | `/v1/guard/reset/{key}` | Reset quota counters for a specific client key |
-| `GET/POST`| `/proxy/{path}` | Protected reverse proxy route with automatic traffic shaping |
-| `WS` | `/ws/traffic` | Real-time WebSocket telemetry stream broadcasting traffic rates |
-
----
-
-## Configuration Reference
-
-Configure via environment variables or a local `.env` file:
-
-| Environment Variable | Default | Description |
-|---|---|---|
-| `ATG_SERVICE_HOST` | `0.0.0.0` | Host interface for FastAPI REST server |
-| `ATG_SERVICE_PORT` | `8000` | Port for FastAPI REST server |
-| `ATG_API_KEY_HEADER` | `X-API-Key` | Header name for client key identification |
-| `ATG_STORAGE_BACKEND` | `memory` | Rate limiter backend: `memory` or `redis` |
-| `ATG_REDIS_URL` | `redis://localhost:6379/0` | Async Redis connection URL |
-| `ATG_DEFAULT_ALGORITHM` | `SLIDING_WINDOW` | Rate limiting algorithm: `SLIDING_WINDOW` or `TOKEN_BUCKET` |
-| `ATG_WINDOW_SIZE_SEC` | `60` | Base window duration in seconds |
-| `ATG_FREE_RATE_PER_MIN` | `60` | Free tier requests per minute |
-| `ATG_FREE_BURST` | `15` | Free tier instantaneous burst capacity |
-| `ATG_PRO_RATE_PER_MIN` | `600` | Pro tier requests per minute |
-| `ATG_PRO_BURST` | `80` | Pro tier instantaneous burst capacity |
-| `ATG_ENTERPRISE_RATE_PER_MIN` | `6000` | Enterprise tier requests per minute |
-| `ATG_ENTERPRISE_BURST` | `500` | Enterprise tier instantaneous burst capacity |
-| `ATG_SHED_ENABLED` | `true` | Enable adaptive latency and concurrency load shedding |
-| `ATG_SHED_P95_LATENCY_THRESHOLD_MS` | `400.0` | P95 latency threshold (ms) triggering shedding |
-| `ATG_SHED_CONCURRENCY_CEILING` | `100` | In-flight concurrency ceiling triggering shedding |
-| `ATG_SHED_MIN_SHED_PRIORITY` | `3` | Priority threshold; tiers with priority $\le 3$ are shed |
-
----
-
-## Docker Deployment
-
-Run using Docker Compose:
+### 4. Docker Deployment
 
 ```bash
-docker-compose up -d --build
-```
-
-Check service logs:
-```bash
-docker-compose logs -f traffic-guard
+docker compose up -d --build
+docker compose logs -f traffic-guard
 ```
 
 ---
 
-## Automated Verification & Testing
+## 🌐 REST & WebSocket API Reference
 
-Execute the complete test suite:
+Paths `/health`, `/docs`, `/openapi.json`, `/ws/*`, and `/v1/guard/*` bypass outer `TrafficGuardMiddleware` throttling so operational and sidecar endpoints remain reachable during traffic spikes.
+
+| Method | Endpoint | Tag | Description |
+|--------|----------|-----|-------------|
+| `GET` | `/health` | `System` | Health check returning `{"status": "ok", "service": "api-traffic-guard"}`. |
+| `POST` | `/v1/guard/check` | `Sidecar Evaluator` | Evaluates `CheckRequest` (`key`, `cost`; `tier` in body is deprecated and ignored in favor of server-side key mapping). Returns `200`, `429`, or `503` with `RateLimitResult` JSON and RFC headers. |
+| `GET` | `/v1/guard/tiers` | `Configuration` | Returns active `FREE`, `PRO`, and `ENTERPRISE` `TierPolicy` definitions. |
+| `GET` | `/v1/guard/metrics` | `Telemetry` | Returns `TrafficMetrics` (request totals, RPS, rolling P95 latency, active concurrency, `is_shedding`, per-tier breakdown). |
+| `POST` | `/v1/guard/reset/{key}` | `Management` | Resets rate-limit counters for a specific client `key`. |
+| `GET`, `POST` | `/proxy/{target_path}` | `Reverse Proxy` | Middleware-protected demonstration proxy route returning resolved `client_key`, `client_tier`, `target_path`, and timestamp. |
+| `WS` | `/ws/traffic` | WebSocket | Streams `TrafficMetrics` JSON snapshots every `0.5` seconds. |
+
+---
+
+## ⚙️ Configuration (`.env.example` & `GuardConfig`)
+
+`GuardConfig.resolve_api_key_tiers()` reads `ATG_API_KEYS_FILE` and `ATG_API_KEYS` directly from the process environment (`os.environ`). Engine, tier policy, and load-shedding parameters are defined in `.env.example` and validated through Pydantic v2 configuration models (`GuardConfig`, `EngineConfig`, `PolicyConfig`, `AdaptiveShedConfig`):
+
+| Variable (`.env.example`) | `GuardConfig` Field | Default | Description |
+|---------------------------|---------------------|---------|-------------|
+| `ATG_SERVICE_HOST` | `service_host` | `0.0.0.0` | Bind host for the FastAPI service (`atg serve` defaults to `127.0.0.1` unless `--host` is passed). |
+| `ATG_SERVICE_PORT` | `service_port` | `8000` | TCP listen port (`1024`–`65535`). |
+| `ATG_API_KEY_HEADER` | `api_key_header` | `X-API-Key` | HTTP header inspected for client API key lookup. |
+| `ATG_API_KEYS_FILE` | `api_keys_file` | `None` | Path to a JSON file mapping API keys to tiers (`{"key": "PRO"}`), loaded via `os.environ`. |
+| `ATG_API_KEYS` | `api_key_tiers` | `{}` | Inline JSON object in `os.environ` mapping API keys to `FREE`, `PRO`, or `ENTERPRISE`. |
+| `ATG_STORAGE_BACKEND` | `engine.storage_backend` | `memory` | Storage engine selector: `memory` (`InMemoryLimiter`) or `redis` (`RedisLimiter` fallback adapter). |
+| `ATG_REDIS_URL` | `engine.redis_url` | `redis://localhost:6379/0` | Redis connection URL setting on `EngineConfig`. |
+| `ATG_DEFAULT_ALGORITHM` | `engine.default_algorithm` | `SLIDING_WINDOW` | Default rate-limiting algorithm (`SLIDING_WINDOW` or `TOKEN_BUCKET`). |
+| `ATG_WINDOW_SIZE_SEC` | `engine.window_size_sec` | `60` | Base rate-limiting window duration in seconds (`1`–`3600`). |
+| `ATG_FREE_RATE_PER_MIN` | `policies.free_rate_per_min` | `60` | `FREE` tier allowed requests per minute (`priority_level=1`). |
+| `ATG_FREE_BURST` | `policies.free_burst` | `15` | `FREE` tier token-bucket burst capacity. |
+| `ATG_PRO_RATE_PER_MIN` | `policies.pro_rate_per_min` | `600` | `PRO` tier allowed requests per minute (`priority_level=5`). |
+| `ATG_PRO_BURST` | `policies.pro_burst` | `80` | `PRO` tier token-bucket burst capacity. |
+| `ATG_ENTERPRISE_RATE_PER_MIN` | `policies.enterprise_rate_per_min` | `6000` | `ENTERPRISE` tier allowed requests per minute (`priority_level=10`). |
+| `ATG_ENTERPRISE_BURST` | `policies.enterprise_burst` | `500` | `ENTERPRISE` tier token-bucket burst capacity. |
+| `ATG_SHED_ENABLED` | `shedding.enabled` | `true` | Enables adaptive latency and concurrency load shedding. |
+| `ATG_SHED_P95_LATENCY_THRESHOLD_MS` | `shedding.p95_latency_threshold_ms` | `400.0` | Rolling nearest-rank P95 latency threshold (ms) that triggers overload shedding. |
+| `ATG_SHED_CONCURRENCY_CEILING` | `shedding.concurrency_ceiling` | `100` | Active concurrent request ceiling that triggers overload shedding. |
+| `ATG_SHED_LATENCY_WINDOW_SAMPLES` | `shedding.latency_window_samples` | `200` | Maximum rolling latency samples retained in the P95 evaluation deque. |
+| `ATG_SHED_MIN_SHED_PRIORITY` | `shedding.min_shed_priority` | `3` | Tiers with `priority_level <= min_shed_priority` are shed during overload. |
+
+---
+
+## 🧪 Running Tests & Linter
+
+The automated test suite verifies sliding-window decay, token-bucket burst replenishment and monotonic clock handling, multithreaded `RLock` safety, nearest-rank P95 load shedding, server-side API-key tier resolution, anti-spoofing middleware behavior, WebSocket telemetry, OpenAPI examples, and CLI commands:
 
 ```bash
-# Run pytest with concise tracebacks
-pytest tests -v
-
-# Run linting checks
+pytest -v
 ruff check src tests
-
-# Format code
-ruff format src tests
 ```
 
 ---
 
-## License
+## 📌 Known Limitations & Extension Points
 
-This project is licensed under the terms of the [MIT License](LICENSE).
-
+- **Storage Backend (`RedisLimiter` Adapter)**: `InMemoryLimiter` provides full thread-safe single-process rate limiting out of the box with zero external dependencies. `RedisLimiter` currently acts as a drop-in `BaseLimiterBackend` scaffold that delegates to `InMemoryLimiter` for standalone/CI execution; multi-replica shared counters require wiring an async Redis Lua driver into `RedisLimiter`.
+- **Demonstration Proxy Route**: `GET/POST /proxy/{target_path}` demonstrates `TrafficGuardMiddleware` quota enforcement and client identification; production reverse-proxy forwarding to upstream origin URLs is performed either by mounting `TrafficGuardMiddleware` directly on your FastAPI application or calling `POST /v1/guard/check` from NGINX/Envoy.
+- **In-Process CLI Inspection**: `atg inspect-keys` and `atg metrics` instantiate a local `TrafficGuardManager` from `GuardConfig`; live telemetry from a running `atg serve` process is queried via `GET /v1/guard/metrics` or `WS /ws/traffic`.
 
 ---
 
 ## 🖼️ User Interface & System Preview
 
-*Interactive operational view and real-time telemetry dashboard.*
+*Captured directly from the FastAPI Swagger UI (`/docs`), CLI runner (`python -m api_traffic_guard.cli --help`), and automated `pytest` suite.*
 
-```
-+------------------------------------------------------------------------------------+
-|  API TRAFFIC GUARD -- PRODUCTION COCKPIT                            |
-+------------------------------------------------------------------------------------+
-|  Status: HEALTHY (P99 < 35ms)  |  Workers: 4 Active  |  Zero Data Loss: 100.0%    |
-|                                                                                    |
-|  [ Live Ingestion Stream ]           [ Pipeline Health & Automated Audits ]        |
-|  * Event Rate: 1,500 ops/sec         * Schema Validation: PASS (Pydantic v2)      |
-|  * Memory Footprint: 92 MB           * Dead-Letter Isolation: 0 Unhandled         |
-|  * P99 Processing: 28 ms             * Storage Tier: SQLite / PostgreSQL / DuckDB  |
-|                                                                                    |
-|  [ View Detailed Telemetry -> ]      [ Export Audited Data (.csv / .json) -> ]     |
-+------------------------------------------------------------------------------------+
-```
+![FastAPI Swagger UI overview showing System, Sidecar Evaluator, Configuration, Telemetry, Management, and Reverse Proxy endpoints](screenshots/03_api_docs.png)
 
-![документація API](screenshots/03_api_docs.png)
+![Swagger UI POST /v1/guard/check evaluation returning HTTP 200 with RateLimitResult JSON and X-RateLimit headers](screenshots/03_api_call1_post-v1-guard-check.png)
 
-![підсумок тестів](screenshots/01_tests.png)
+![Automated test suite execution output showing 26 pytest checks passing](screenshots/01_tests.png)
 
-![довідка CLI](screenshots/04_cli_1.png)
+![CLI help output displaying test-load, inspect-keys, metrics, and serve commands](screenshots/04_cli_1.png)
 
-Усі скріншоти (5): [screenshots/](screenshots/README.md)
-
+All screenshots (5): [screenshots/](screenshots/README.md)
 
 ---
 
@@ -288,4 +279,4 @@ The core engine is closed-source proprietary software available for **commercial
 - **Direct Email:** [`zymaneta@gmail.com`](mailto:zymaneta@gmail.com)
 - **GitHub:** [@zymaneta-eng](https://github.com/zymaneta-eng)
 - **Turnkey Integration:** Full setup with your existing infrastructure, custom business rules, and SLA monitoring within 48–72 hours.
-- **SLA & Response:** Inquiries are reviewed and answered within 2–4 business hours.
+- **SLA & Response:** Enterprise inquiries are reviewed and answered within 2–4 business hours.

@@ -1,21 +1,21 @@
 # Screenshots
 
-### підсумок тестів
+### Automated Test Suite Summary (`pytest -q`)
 
-![підсумок тестів](01_tests.png)
+![Automated test suite execution output showing 26 pytest checks passing](01_tests.png)
 
-### виклик API і відповідь
+### Swagger UI: Sidecar Rate-Limit Evaluation (`POST /v1/guard/check`)
 
-![виклик API і відповідь](03_api_call1_post-v1-guard-check.png)
+![Swagger UI POST /v1/guard/check response showing RateLimitResult JSON and X-RateLimit HTTP headers for a PRO tier key](03_api_call1_post-v1-guard-check.png)
 
-### виклик API і відповідь
+### Swagger UI: Active Client Tier Policies (`GET /v1/guard/tiers`)
 
-![виклик API і відповідь](03_api_call2_get-v1-guard-tiers.png)
+![Swagger UI GET /v1/guard/tiers response showing FREE, PRO, and ENTERPRISE rate limits, burst capacities, and priority levels](03_api_call2_get-v1-guard-tiers.png)
 
-### документація API
+### FastAPI OpenAPI 3.1 Interactive Documentation (`/docs`)
 
-![документація API](03_api_docs.png)
+![FastAPI Swagger UI endpoint reference and Pydantic schemas for API Traffic Guard v1.0.0](03_api_docs.png)
 
-### довідка CLI
+### CLI Help & Available Commands (`python -m api_traffic_guard.cli --help`)
 
-![довідка CLI](04_cli_1.png)
+![CLI help output listing test-load, inspect-keys, metrics, and serve commands](04_cli_1.png)
